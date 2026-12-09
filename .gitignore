@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Runtime / temporary files
+*.log
+*.pid
+*.state
+*.wav
+.DS_Store
+
+# IDE / editor
+.vs/
+.vscode/
+.idea/
+*.swp
