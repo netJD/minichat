@@ -12,6 +12,7 @@
     button { cursor: pointer; background: #2563eb; border: none; }
     button.active { background: #dc2626; }
     button.secondary { background: #374151; }
+    label.inline-check { display: inline-flex; align-items: center; gap: 6px; font-size: 0.85rem; color: #d1d5db; cursor: pointer; }
     #status { font-size: 0.9rem; color: #fbbf24; }
     #configPanel { display: none; border: 1px solid #2a2a2a; border-radius: 8px; padding: 14px; background: #171717; margin-bottom: 12px; }
     #configPanel.open { display: block; }
@@ -38,6 +39,10 @@
     <button id="voiceChatBtn" type="button">Voice Chat</button>
     <button id="configBtn" type="button" class="secondary">Config</button>
     <button id="clearBtn" type="button" class="secondary">Clear</button>
+    <label class="inline-check" title="Automatically continue if a response stops early">
+      <input id="autoContinueCheck" type="checkbox" checked />
+      Auto-Continue
+    </label>
     <span id="status">Idle</span>
   </div>
 
@@ -101,7 +106,7 @@
 
       <div class="cfg-field">
         <label for="maxTokensInput">Max Reply Tokens (num_predict)</label>
-        <input id="maxTokensInput" type="number" min="32" max="512" step="16" />
+        <input id="maxTokensInput" type="number" min="32" max="16384" step="16" />
       </div>
     </div>
 
@@ -121,6 +126,10 @@
 
   <script>
     const CFG_KEY = "minichat_config_v1";
+    const HISTORY_KEY = "minichat_history_v1";
+    const MAX_AUTO_CONTINUES = 12;
+    const OLLAMA_BASE = "http://" + (window.location.hostname || "127.0.0.1") + ":11434";
+
     const DEFAULT_CFG = {
       stt_engine: "whisper",
       whisper_model: "base",
@@ -137,10 +146,12 @@
     const chatEl = document.getElementById("chat");
     const formEl = document.getElementById("chatForm");
     const inputEl = document.getElementById("promptInput");
+    const sendBtn = document.getElementById("sendBtn");
     const voiceChatBtn = document.getElementById("voiceChatBtn");
     const configBtn = document.getElementById("configBtn");
     const configPanel = document.getElementById("configPanel");
     const clearBtn = document.getElementById("clearBtn");
+    const autoContinueCheck = document.getElementById("autoContinueCheck");
     const statusEl = document.getElementById("status");
 
     const sttEngineSelect = document.getElementById("sttEngineSelect");
@@ -157,7 +168,22 @@
     const resetCfgBtn = document.getElementById("resetCfgBtn");
     const cfgNoteEl = document.getElementById("cfgNote");
 
-    let history = [];
+    function loadHistory() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+
+    function saveHistory(items) {
+      try {
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(items));
+      } catch {}
+    }
+
+    let history = loadHistory();
     let pollTimer = null;
     let renderedCount = 0;
     let voiceActive = false;
@@ -235,7 +261,7 @@
       cfg = readConfigFromInputs();
       applyConfigToInputs(cfg);
       await persistConfig(cfg);
-      cfgNoteEl.textContent = "Saved (" + cfg.stt_engine + ":" + cfg.whisper_model + ", out: " + cfg.audio_out + ")";
+      cfgNoteEl.textContent = "Saved (" + cfg.stt_engine + ":" + cfg.whisper_model + ", max_tokens: " + cfg.max_tokens + ")";
     });
 
     resetCfgBtn.addEventListener("click", async () => {
@@ -257,11 +283,23 @@
       div.textContent = raw;
       chatEl.appendChild(div);
       chatEl.scrollTop = chatEl.scrollHeight;
+      return div;
+    }
+
+    function renderSavedHistory() {
+      chatEl.innerHTML = "";
+      history.forEach(item => {
+        if (item.role === "user") {
+          addLine("You: " + item.content);
+        } else if (item.role === "assistant") {
+          addLine("AI: " + item.content);
+        }
+      });
     }
 
     async function loadModels() {
       try {
-        const res = await fetch("http://127.0.0.1:11434/api/tags");
+        const res = await fetch(OLLAMA_BASE + "/api/tags");
         const data = await res.json();
         modelSelect.innerHTML = "";
         (data.models || []).forEach(m => {
@@ -348,55 +386,169 @@
 
     clearBtn.addEventListener("click", () => {
       history = [];
+      saveHistory(history);
       renderedCount = 0;
       chatEl.innerHTML = "";
+      statusEl.textContent = "Idle";
     });
+
+    function cleanContinuationChunk(text, prevText) {
+      return text;
+      let out = text
+        .replace(/^```[a-zA-Z0-9_-]*\r?\n?/, "")
+        .replace(/\r?\n?```$/, "");
+
+      const maxOverlap = Math.min(40, prevText.length, out.length);
+      for (let len = maxOverlap; len >= 2; len--) {
+        if (prevText.slice(-len) === out.slice(0, len)) {
+          out = out.slice(len);
+          break;
+        }
+      }
+      return out;
+    }
+
+    function getCleanTail(text) {
+      const slice = text.slice(-80);
+      const boundary = Math.max(slice.lastIndexOf(" "), slice.lastIndexOf("\n"));
+      return boundary > 10 ? slice.slice(boundary + 1) : slice;
+    }
+
+    async function streamOllamaPass(model, messages, aiDiv, fullReplySoFar, isContinuation) {
+      let rawChunk = "";
+      let displayChunk = "";
+      let hitTokenCap = false;
+      let streamError = null;
+
+      try {
+        const res = await fetch(OLLAMA_BASE + "/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model,
+            stream: true,
+            messages,
+            options: { num_predict: Math.max(cfg.max_tokens, 4096), num_ctx: 8192 }
+          })
+        });
+
+        if (!res.ok || !res.body) {
+          throw new Error("HTTP " + res.status);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const parts = buf.split("\n");
+          buf = parts.pop() || "";
+
+          for (const p of parts) {
+            if (!p.trim()) continue;
+            const j = JSON.parse(p);
+            if (j.message && j.message.content) {
+              rawChunk += j.message.content;
+              displayChunk = isContinuation
+                ? cleanContinuationChunk(rawChunk, fullReplySoFar)
+                : rawChunk;
+              aiDiv.textContent = "AI: " + (fullReplySoFar + displayChunk);
+              chatEl.scrollTop = chatEl.scrollHeight;
+            }
+            if (j.done) {
+              if (j.done_reason === "length") {
+                hitTokenCap = true;
+              }
+            }
+          }
+        }
+      } catch (err) {
+        streamError = err;
+      }
+
+      const finalChunk = isContinuation
+        ? cleanContinuationChunk(rawChunk, fullReplySoFar)
+        : rawChunk;
+      return { chunkReply: finalChunk, hitTokenCap, streamError };
+    }
 
     formEl.addEventListener("submit", async e => {
       e.preventDefault();
       const text = inputEl.value.trim();
       if (!text) return;
       inputEl.value = "";
+      sendBtn.disabled = true;
+
+      const priorMessages = [...history];
+      history.push({ role: "user", content: text });
+      saveHistory(history);
+
       addLine("You: " + text);
-
+      const aiDiv = addLine("AI: ...");
       const model = modelSelect.value || "gemma3:1b";
-      const aiDiv = document.createElement("div");
-      aiDiv.className = "msg ai";
-      aiDiv.textContent = "AI: ...";
-      chatEl.appendChild(aiDiv);
 
-      let reply = "";
-      const res = await fetch("http://127.0.0.1:11434/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model,
-          stream: true,
-          messages: [...history.slice(-6), { role: "user", content: text }],
-          options: { num_predict: cfg.max_tokens }
-        })
-      });
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
+      let fullReply = "";
+      let continuations = 0;
+      statusEl.textContent = "Thinking...";
+
       while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const parts = buf.split("\n");
-        buf = parts.pop() || "";
-        for (const p of parts) {
-          if (!p.trim()) continue;
-          const j = JSON.parse(p);
-          if (j.message && j.message.content) {
-            reply += j.message.content;
-            aiDiv.textContent = "AI: " + reply;
-          }
+        const isContinuation = continuations > 0;
+        let turnMessages;
+
+        if (!isContinuation) {
+          turnMessages = [...priorMessages, { role: "user", content: text }];
+        } else {
+          turnMessages = [
+            ...priorMessages,
+            { role: "user", content: text },
+            { role: "assistant", content: fullReply }
+          ];
+          statusEl.textContent = "Continuing (" + continuations + "/" + MAX_AUTO_CONTINUES + ")...";
         }
+
+        const { chunkReply, hitTokenCap, streamError } = await streamOllamaPass(
+          model,
+          turnMessages,
+          aiDiv,
+          fullReply,
+          isContinuation
+        );
+
+        if (chunkReply) {
+          fullReply += chunkReply;
+        }
+
+        if (!fullReply.trim()) {
+          aiDiv.textContent = streamError
+            ? "AI: [Connection interrupted: " + streamError.message + "]"
+            : "AI: [No response received]";
+          break;
+        }
+
+        const shouldContinue =
+          autoContinueCheck.checked &&
+          continuations < MAX_AUTO_CONTINUES &&
+          (hitTokenCap || Boolean(streamError)) &&
+          Boolean(chunkReply && chunkReply.trim());
+
+        if (!shouldContinue) {
+          break;
+        }
+
+        continuations++;
       }
-      history.push({ role: "user", content: text }, { role: "assistant", content: reply.trim() });
+
+      history.push({ role: "assistant", content: fullReply.trim() });
+      saveHistory(history);
+      statusEl.textContent = "Idle";
+      sendBtn.disabled = false;
+      inputEl.focus();
     });
 
+    renderSavedHistory();
     loadModels();
   </script>
 </body>
